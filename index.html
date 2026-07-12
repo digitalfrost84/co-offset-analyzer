@@ -731,7 +731,7 @@
                     <div class="empty-state-inner">
                         <div class="empty-icon">CO</div>
                         <h2>Ready to analyze</h2>
-                        <p>Recommended per-core offsets will appear here after a valid HWiNFO64 CSV is loaded.</p>
+                        <p>Per-core recommendations will appear after a valid HWiNFO64 CSV is loaded.</p>
                     </div>
                 </div>
             </section>
@@ -756,6 +756,7 @@
         const AUTO_LOAD_MIN_PER_CORE_A = 2.5;
         const AUTO_LOAD_MIN_FLOOR_A = 20;
         const CLOCK_STRETCH_MIN_ROWS = 100;
+        const MIN_ACTIONABLE_ROWS = 30;
 
         updateOffsetInputs();
         updateLoadThresholdMode();
@@ -1030,12 +1031,12 @@
 
         function useRecommendationsAsCurrent() {
             if (!latestRecommendations) {
-                setStatus('No recommendations to use');
+                setStatus('No actionable trial offsets to use');
                 return;
             }
 
             const applied = applyOffsetsToInputs(latestRecommendations);
-            setStatus(`Applied ${applied} recommendations as current`);
+            setStatus(`Applied ${applied} trial offsets as current`);
         }
 
         function clearCsv() {
@@ -1291,7 +1292,12 @@
             });
 
 
-            if (Object.keys(groups).length === 0) {
+            const memberships = coreIndexes.map(core => Object.values(groups)
+                .filter(cores => cores.includes(core)).length);
+            const incompleteOrAmbiguous = memberships.some(count => count !== 1);
+
+            if (Object.keys(groups).length === 0 || incompleteOrAmbiguous) {
+                Object.keys(groups).forEach(group => delete groups[group]);
                 groups.CPU = [...coreIndexes];
             }
 
@@ -1317,9 +1323,9 @@
             return Object.entries(groups).find(([, cores]) => cores.includes(coreIdx))?.[0] || 'CPU';
         }
 
-        function calculateReferenceMeans(vidMeans, groups) {
-            const referenceMeans = {};
-            const groupMeans = {};
+        function calculateReferenceBaselines(vidMeans, groups) {
+            const referenceBaselines = {};
+            const groupBaselines = {};
             const meansByCore = {};
 
             Object.entries(vidMeans).forEach(([col, mean]) => {
@@ -1331,14 +1337,14 @@
                 const values = cores.map(core => meansByCore[core]).filter(Number.isFinite);
                 if (values.length === 0) return;
 
-                const groupMean = values.reduce((a, b) => a + b) / values.length;
-                groupMeans[group] = groupMean;
+                const groupBaseline = median(values);
+                groupBaselines[group] = groupBaseline;
                 cores.forEach(core => {
-                    referenceMeans[core] = groupMean;
+                    referenceBaselines[core] = groupBaseline;
                 });
             });
 
-            return { referenceMeans, groupMeans };
+            return { referenceBaselines, groupBaselines };
         }
 
         function readCsvLine(text, cursor) {
@@ -1568,7 +1574,7 @@
                 return {
                     label: directCurrentCol,
                     kind: 'current',
-                    note: 'direct SVI3 core current',
+                    note: 'SVI3 TFN VDDCR_VDD rail current (all cores)',
                     read: row => parseNumber(row[directCurrentCol])
                 };
             }
@@ -1579,7 +1585,7 @@
                 return {
                     label: `${corePowerCol} / ${vddVoltageCol}`,
                     kind: 'estimatedCurrent',
-                    note: 'estimated from SVI3 core power / VDD voltage',
+                    note: 'SVI3 TFN core-rail P/V current proxy',
                     read: row => {
                         const power = parseNumber(row[corePowerCol]);
                         const voltage = parseNumber(row[vddVoltageCol]);
@@ -1653,11 +1659,14 @@
                 }
 
                 const selectedCoreCount = resolveCoreCount();
+                const seenVidCores = new Set();
                 const vidCols = data.headers
                     .filter(isCoreVidColumn)
                     .filter(h => {
                         const coreIdx = getCoreIndexFromVidColumn(h);
-                        return coreIdx !== null && coreIdx < selectedCoreCount;
+                        if (coreIdx === null || coreIdx >= selectedCoreCount || seenVidCores.has(coreIdx)) return false;
+                        seenVidCores.add(coreIdx);
+                        return true;
                     });
                 const coreIndexes = vidCols
                     .map(getCoreIndexFromVidColumn)
@@ -1671,12 +1680,25 @@
                 const loadThreshold = await resolveLoadThresholdAsync(data.rows, data.headers, loadSensor, coreIndexes, selectedCoreCount, loadThresholdMode, manualMinCurrent, analysisId);
                 ensureAnalysisCurrent(analysisId);
 
-                const validRows = await filterRowsByCurrentAsync(data.rows, loadSensor, loadThreshold.current, analysisId);
+                const loadRows = await filterRowsByCurrentAsync(
+                    data.rows,
+                    loadSensor,
+                    loadThreshold.current,
+                    analysisId,
+                    loadThreshold.usageSensor,
+                    loadThreshold.usageThreshold
+                );
                 ensureAnalysisCurrent(analysisId);
 
-                if (validRows.length === 0) {
+                if (loadRows.length === 0) {
                     throw new Error(`No rows found with load current >= ${formatAmps(loadThreshold.current)} using ${loadSensor.note}`);
                 }
+                const validRows = await filterRowsWithCompleteVidsAsync(loadRows, vidCols, analysisId);
+                ensureAnalysisCurrent(analysisId);
+                if (validRows.length === 0) {
+                    throw new Error('Loaded rows did not contain complete, plausible simultaneous VID samples for every analyzed core.');
+                }
+
                 const vidMeans = await calculateVidMeansAsync(validRows, vidCols, analysisId);
                 ensureAnalysisCurrent(analysisId);
 
@@ -1688,19 +1710,20 @@
                     throw new Error(`No usable VID samples for core${missingVidCores.length === 1 ? '' : 's'} ${missingVidCores.join(', ')} in the filtered rows.`);
                 }
 
-                const meanValues = Object.values(vidMeans);
-                const globalMean = meanValues.reduce((a, b) => a + b) / meanValues.length;
                 const correlation = await calculateAvgCorrelationAsync(validRows, vidCols, analysisId);
                 ensureAnalysisCurrent(analysisId);
 
                 const groups = resolveAnalysisGroups(data.headers, coreIndexes);
                 await paintProgress('Calculating offsets', 84, `${coreIndexes.length} cores`);
-                const { referenceMeans, groupMeans } = calculateReferenceMeans(vidMeans, groups);
-                const vidStats = calculateVidStats(vidMeans, referenceMeans);
+                const { referenceBaselines, groupBaselines } = calculateReferenceBaselines(vidMeans, groups);
+                const vidStats = calculateVidStats(vidMeans, referenceBaselines);
                 const clockStretch = await calculateClockStretchAsync(validRows, data.headers, coreIndexes, analysisId);
                 ensureAnalysisCurrent(analysisId);
                 const limitHeadroom = calculateLimitHeadroom(data.rows, validRows, data.headers);
-                const recommendations = calculateOffsets(vidMeans, referenceMeans, mvStep, currentOffsets, vidStats);
+                const railContext = calculateRailContext(validRows, data.headers, loadSensor);
+                const recommendationGate = evaluateRecommendationGate(validRows.length, clockStretch);
+                const recommendations = recommendationGate.actionable
+                    ? calculateOffsets(vidMeans, referenceBaselines, mvStep, currentOffsets, vidStats) : preserveCurrentOffsets(vidMeans, currentOffsets);
 
                 await paintProgress('Rendering results', 97, `${validRows.length.toLocaleString()} filtered rows`);
                 displayResults(resultsDiv, {
@@ -1713,15 +1736,16 @@
                     correlation,
                     mvStep,
                     vidMeans,
-                    globalMean,
-                    referenceMeans,
-                    groupMeans,
+                    referenceBaselines,
+                    groupBaselines,
                     groups,
                     currentOffsets,
+                    recommendationGate,
                     recommendations,
                     clockStretch,
                     limitHeadroom,
-                    loadSensor
+                    loadSensor,
+                    railContext
                 });
                 setProgress('Analysis complete', 100, `${validRows.length.toLocaleString()} filtered rows`);
             } catch (error) {
@@ -1741,7 +1765,9 @@
                 return {
                     mode: 'manual',
                     current: manualMinCurrent,
-                    label: `Manual >= ${formatAmps(manualMinCurrent)}`
+                    label: `Manual >= ${formatAmps(manualMinCurrent)}`,
+                    usageSensor: null,
+                    usageThreshold: null
                 };
             }
 
@@ -1814,7 +1840,8 @@
                 thresholdSource,
                 sampleCount: samples.length,
                 highUsageRows: highUsageValues.length,
-                usageThreshold: usageSensor ? AUTO_LOAD_USAGE_MIN : null,
+                usageSensor: method === 'cpuUsage' ? usageSensor : null,
+                usageThreshold: method === 'cpuUsage' ? AUTO_LOAD_USAGE_MIN : null,
                 usageSensorLabel: usageSensor?.label || '',
                 p75,
                 p90,
@@ -1905,13 +1932,16 @@
             return `${roundToTenth(value).toFixed(1)} A`;
         }
 
-        async function filterRowsByCurrentAsync(rows, loadSensor, minCurrent, analysisId) {
+        async function filterRowsByCurrentAsync(rows, loadSensor, minCurrent, analysisId, usageSensor = null, minUsage = null) {
             const validRows = [];
             let lastYield = performance.now();
 
             for (let i = 0; i < rows.length; i++) {
                 const current = loadSensor.read(rows[i]);
-                if (Number.isFinite(current) && current >= minCurrent) {
+                const usage = usageSensor ? usageSensor.read(rows[i]) : NaN;
+                const usageMatches = !usageSensor || !Number.isFinite(minUsage)
+                    || (Number.isFinite(usage) && usage >= minUsage);
+                if (Number.isFinite(current) && current >= minCurrent && usageMatches) {
                     validRows.push(rows[i]);
                 }
 
@@ -1928,6 +1958,29 @@
             return validRows;
         }
 
+        async function filterRowsWithCompleteVidsAsync(rows, vidCols, analysisId) {
+            const validRows = [];
+            let lastYield = performance.now();
+
+            for (let i = 0; i < rows.length; i++) {
+                const complete = vidCols.every(col => {
+                    const value = parseNumber(rows[i][col]);
+                    return Number.isFinite(value) && value >= 0.2 && value <= 2.0;
+                });
+                if (complete) validRows.push(rows[i]);
+
+                if (i % 5000 === 0 && performance.now() - lastYield >= ANALYSIS_YIELD_MS) {
+                    ensureAnalysisCurrent(analysisId);
+                    setProgress('Validating VID samples', 50, `${validRows.length.toLocaleString()} complete rows`);
+                    await yieldToBrowser();
+                    lastYield = performance.now();
+                }
+            }
+
+            await paintProgress('Validating VID samples', 50, `${validRows.length.toLocaleString()} complete rows`);
+            return validRows;
+        }
+
         async function calculateVidMeansAsync(rows, vidCols, analysisId) {
             const sums = {};
             const counts = {};
@@ -1941,8 +1994,8 @@
             for (let i = 0; i < rows.length; i++) {
                 const row = rows[i];
                 vidCols.forEach(col => {
-                    const value = parseFloat(row[col]);
-                    if (!isNaN(value)) {
+                    const value = parseNumber(row[col]);
+                    if (Number.isFinite(value) && value >= 0.2 && value <= 2.0) {
                         sums[col] += value;
                         counts[col]++;
                     }
@@ -1994,24 +2047,26 @@
 
         async function pearsonCorrelationAsync(rows, col1, col2, analysisId, pairIndex, pairTotal) {
             let n = 0;
-            let sumX = 0;
-            let sumY = 0;
-            let sumXY = 0;
-            let sumX2 = 0;
-            let sumY2 = 0;
+            let meanX = 0;
+            let meanY = 0;
+            let coMoment = 0;
+            let m2X = 0;
+            let m2Y = 0;
             let lastYield = performance.now();
 
             for (let i = 0; i < rows.length; i++) {
-                const x = parseFloat(rows[i][col1]);
-                const y = parseFloat(rows[i][col2]);
+                const x = parseNumber(rows[i][col1]);
+                const y = parseNumber(rows[i][col2]);
 
-                if (!isNaN(x) && !isNaN(y)) {
+                if (Number.isFinite(x) && Number.isFinite(y)) {
                     n++;
-                    sumX += x;
-                    sumY += y;
-                    sumXY += x * y;
-                    sumX2 += x * x;
-                    sumY2 += y * y;
+                    const deltaX = x - meanX;
+                    meanX += deltaX / n;
+                    const deltaY = y - meanY;
+                    meanY += deltaY / n;
+                    coMoment += deltaX * (y - meanY);
+                    m2X += deltaX * (x - meanX);
+                    m2Y += deltaY * (y - meanY);
                 }
 
                 if (i % 5000 === 0 && performance.now() - lastYield >= ANALYSIS_YIELD_MS) {
@@ -2026,15 +2081,33 @@
 
             if (n < 2) return NaN;
 
-            const numerator = n * sumXY - sumX * sumY;
-            const denominator = Math.sqrt((n * sumX2 - sumX * sumX) * (n * sumY2 - sumY * sumY));
-
-            return denominator === 0 ? 0 : numerator / denominator;
+            const denominator = Math.sqrt(m2X * m2Y);
+            if (!Number.isFinite(denominator) || denominator <= Number.EPSILON) return 0;
+            return Math.max(-1, Math.min(1, coMoment / denominator));
         }
 
-        function calculateOffsets(vidMeans, referenceMeans, mvStep, currentOffsets, vidStats) {
+        function preserveCurrentOffsets(vidMeans, currentOffsets) {
+            const preserved = {};
+            Object.keys(vidMeans).forEach(col => {
+                const coreIdx = getCoreIndexFromVidColumn(col);
+                if (coreIdx !== null) preserved[coreIdx] = currentOffsets[coreIdx] || 0;
+            });
+            return preserved;
+        }
+
+        function evaluateRecommendationGate(validRowCount, clockStretch) {
+            if (validRowCount < MIN_ACTIONABLE_ROWS) {
+                return { actionable: false, reason: `Only ${validRowCount} complete load rows; at least ${MIN_ACTIONABLE_ROWS} are required.` };
+            }
+            if (clockStretch?.suspectCount > 0) {
+                return { actionable: false, reason: 'Possible clock stretching makes VID-only trial changes non-actionable.' };
+            }
+            return { actionable: true, reason: '' };
+        }
+
+        function calculateOffsets(vidMeans, referenceBaselines, mvStep, currentOffsets, vidStats) {
             const recommendations = {};
-            if (vidStats.stdDev <= mvStep) {
+            if (vidStats.maxHighDelta < mvStep) {
                 Object.entries(vidMeans).forEach(([col]) => {
                     const coreIdx = getCoreIndexFromVidColumn(col);
                     if (coreIdx !== null) recommendations[coreIdx] = currentOffsets[coreIdx] || 0;
@@ -2042,25 +2115,17 @@
                 return recommendations;
             }
 
-            const anchorCompensation = calculateAnchorCompensation(
-                vidMeans,
-                referenceMeans,
-                currentOffsets,
-                mvStep,
-                vidStats
-            );
 
             Object.entries(vidMeans).forEach(([col, vid]) => {
                 const coreIdx = getCoreIndexFromVidColumn(col);
-                if (coreIdx !== null && Number.isFinite(referenceMeans[coreIdx])) {
-                    const deltaMv = (vid - referenceMeans[coreIdx]) * 1000;
-                    const adjustedDeltaMv = deltaMv > 0 ? deltaMv + anchorCompensation : deltaMv;
-                    const convergenceDelta = Math.max(vidStats.stdDev, vidStats.maxHighDelta);
-                    const delta = calculateAdaptiveStep(adjustedDeltaMv, mvStep, convergenceDelta);
+                if (coreIdx !== null && Number.isFinite(referenceBaselines[coreIdx])) {
+                    const deltaMv = (vid - referenceBaselines[coreIdx]) * 1000;
+                    const delta = deltaMv > 0 ? calculateAdaptiveStep(deltaMv, mvStep) : 0;
                     const baseOffset = currentOffsets[coreIdx] || 0;
+                    const upperBound = Math.max(0, baseOffset);
                     let recommended = baseOffset + delta;
 
-                    recommended = Math.max(-50, Math.min(0, recommended));
+                    recommended = Math.max(-50, Math.min(upperBound, recommended));
                     recommendations[coreIdx] = recommended;
                 }
             });
@@ -2068,50 +2133,25 @@
             return recommendations;
         }
 
-        function calculateAnchorCompensation(vidMeans, referenceMeans, currentOffsets, mvStep, vidStats) {
-            if (vidStats.stdDev < mvStep * 2) return 0;
 
-            const fixedLowDeltas = Object.entries(vidMeans)
-                .map(([col, vid]) => {
-                    const coreIdx = getCoreIndexFromVidColumn(col);
-                    if (coreIdx === null || !Number.isFinite(referenceMeans[coreIdx])) return null;
+        function calculateAdaptiveStep(deltaMv, mvStep) {
+            if (deltaMv < mvStep) return 0;
 
-                    const currentOffset = currentOffsets[coreIdx] || 0;
-                    const deltaMv = (vid - referenceMeans[coreIdx]) * 1000;
-                    return currentOffset >= 0 && deltaMv < -mvStep * 0.5 ? deltaMv : null;
-                })
-                .filter(Number.isFinite);
-
-            if (fixedLowDeltas.length === 0) return 0;
-
-            const meanFixedLow = fixedLowDeltas.reduce((sum, delta) => sum + delta, 0) / fixedLowDeltas.length;
-            return Math.min(mvStep * 4, Math.abs(meanFixedLow) * 0.6);
+            const steps = Math.max(1, Math.floor(deltaMv / mvStep));
+            return -steps;
         }
 
-        function calculateAdaptiveStep(deltaMv, mvStep, convergenceDelta) {
-            const magnitude = Math.abs(deltaMv);
-            if (magnitude < mvStep * 0.5) return 0;
-
-            const rawSteps = magnitude / mvStep;
-            const stillConverging = convergenceDelta >= mvStep;
-            const steps = stillConverging ? Math.max(1, Math.round(rawSteps)) : Math.floor(rawSteps);
-
-            if (steps < 1) return 0;
-
-            return -Math.sign(deltaMv) * steps;
-        }
-
-        function calculateVidStats(vidMeans, referenceMeans) {
+        function calculateVidStats(vidMeans, referenceBaselines) {
             const deltas = Object.entries(vidMeans)
                 .map(([col, mean]) => {
                     const coreIdx = getCoreIndexFromVidColumn(col);
-                    if (coreIdx === null || !Number.isFinite(referenceMeans[coreIdx])) return null;
-                    return (mean - referenceMeans[coreIdx]) * 1000;
+                    if (coreIdx === null || !Number.isFinite(referenceBaselines[coreIdx])) return null;
+                    return (mean - referenceBaselines[coreIdx]) * 1000;
                 })
                 .filter(Number.isFinite);
 
             if (deltas.length === 0) {
-                return { stdDev: 0, maxDelta: 0 };
+                return { stdDev: 0, maxDelta: 0, maxHighDelta: 0 };
             }
 
             const variance = deltas.reduce((sum, delta) => sum + Math.pow(delta, 2), 0) / deltas.length;
@@ -2129,8 +2169,8 @@
             for (let corePosition = 0; corePosition < coreIndexes.length; corePosition++) {
                 const core = coreIndexes[corePosition];
                 const clockCol = findBestCoreColumn(headers, core, scoreReportedClockHeader);
-                const effectiveCol = findBestCoreColumn(headers, core, scoreEffectiveClockHeader);
-                if (!clockCol || !effectiveCol) continue;
+                const effectiveCols = findCoreColumns(headers, core, scoreEffectiveClockHeader);
+                if (!clockCol || effectiveCols.length === 0) continue;
 
                 const c0Col = findBestCoreColumn(headers, core, scoreC0Header);
                 const usageCols = findCoreColumns(headers, core, scoreThreadActivityHeader);
@@ -2144,11 +2184,13 @@
                 for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
                     const row = rows[rowIndex];
                     const clock = parseNumber(row[clockCol]);
-                    const eff = parseNumber(row[effectiveCol]);
+                    const effectiveValues = effectiveCols.map(col => parseNumber(row[col])).filter(Number.isFinite);
+                    const eff = effectiveValues.length > 0 ? Math.max(...effectiveValues) : NaN;
                     if (!Number.isFinite(clock) || !Number.isFinite(eff) || clock < 3000 || eff <= 0) continue;
 
                     const c0 = c0Col ? parseNumber(row[c0Col]) : NaN;
                     if (Number.isFinite(c0) && c0 < 90) continue;
+                    const activeEff = Number.isFinite(c0) ? Math.min(clock * 1.05, eff / (c0 / 100)) : eff;
 
                     if (usageCols.length > 0) {
                         const usageValues = usageCols.map(col => parseNumber(row[col])).filter(Number.isFinite);
@@ -2158,9 +2200,9 @@
                         }
                     }
 
-                    const diff = Math.max(0, clock - eff);
+                    const diff = Math.max(0, clock - activeEff);
                     reported.push(clock);
-                    effective.push(eff);
+                    effective.push(activeEff);
                     stretchMhz.push(diff);
                     stretchPct.push((diff / clock) * 100);
 
@@ -2180,8 +2222,8 @@
                 const medianPct = percentile(stretchPct, 0.5);
                 const p95Pct = percentile(stretchPct, 0.95);
                 let status = 'ok';
-                if (stretchPct.length < CLOCK_STRETCH_MIN_ROWS) status = 'lowData';
-                else if (medianPct >= 7 || p95Pct >= 10) status = 'suspect';
+                if (medianPct >= 7 || p95Pct >= 10) status = 'suspect';
+                else if (stretchPct.length < CLOCK_STRETCH_MIN_ROWS) status = 'lowData';
                 else if (medianPct >= 4 || p95Pct >= 6) status = 'watch';
 
                 summaries[core] = {
@@ -2210,6 +2252,36 @@
                 worstP95: worst ? worst.p95Pct : 0,
                 suspectCount,
                 watchCount
+            };
+        }
+
+        function calculateRailContext(rows, headers, loadSensor) {
+            const voltageColumn = findBestColumn(headers, scoreVddVoltageHeader);
+            if (!voltageColumn) return { available: false };
+
+            const samples = rows
+                .map(row => {
+                    const voltage = parseNumber(row[voltageColumn]);
+                    const current = loadSensor.read(row);
+                    return { voltage, current };
+                })
+                .filter(sample => Number.isFinite(sample.voltage) && sample.voltage >= 0.2
+                    && sample.voltage <= 2.0 && Number.isFinite(sample.current));
+
+            if (samples.length === 0) return { available: false };
+
+            const voltages = samples.map(sample => sample.voltage);
+            const currents = samples.map(sample => sample.current);
+            return {
+                available: true,
+                voltageColumn,
+                rows: samples.length,
+                meanVoltage: mean(voltages),
+                p10Voltage: percentile(voltages, 0.10),
+                p90Voltage: percentile(voltages, 0.90),
+                meanCurrent: mean(currents),
+                p10Current: percentile(currents, 0.10),
+                p90Current: percentile(currents, 0.90)
             };
         }
 
@@ -2377,6 +2449,14 @@
             return values.reduce((sum, value) => sum + value, 0) / values.length;
         }
 
+        function median(values) {
+            const sorted = [...values].sort((a, b) => a - b);
+            const midpoint = Math.floor(sorted.length / 2);
+            return sorted.length % 2 === 0
+                ? (sorted[midpoint - 1] + sorted[midpoint]) / 2
+                : sorted[midpoint];
+        }
+
         function percentile(values, fraction) {
             if (values.length === 0) return 0;
             const sorted = [...values].sort((a, b) => a - b);
@@ -2435,14 +2515,14 @@
             if (!text) return;
 
             navigator.clipboard.writeText(text).then(() => {
-                setStatus('Recommendations copied');
+                setStatus('Trial offsets copied');
             }).catch(() => {
                 setStatus('Copy unavailable');
             });
         }
 
         function displayResults(container, results) {
-            latestRecommendations = { ...results.recommendations };
+            latestRecommendations = results.recommendationGate?.actionable ? { ...results.recommendations } : null;
             const sortedVid = Object.entries(results.vidMeans).sort((a, b) => {
                 const aCore = getCoreIndexFromVidColumn(a[0]) ?? 0;
                 const bCore = getCoreIndexFromVidColumn(b[0]) ?? 0;
@@ -2457,15 +2537,14 @@
             const rowLabel = getFilteredRowLabel(results.validRows);
             const spreadStatus = getSpreadStatus(results.stdDev, results.mvStep);
             const maxDeltaStatus = getMaxDeltaStatus(results.maxDelta, results.mvStep);
-            const correlationStatus = getCorrelationStatus(results.correlation);
-            const guidance = buildGuidance(results, maxDeltaStatus, correlationStatus, rowStatus);
+            const guidance = buildGuidance(results, maxDeltaStatus, rowStatus);
             const clockStretchStatus = getClockStretchStatus(results.clockStretch);
             const limitHeadroomStatus = getLimitHeadroomStatus(results.limitHeadroom);
 
             let html = '';
             html += `<div class="message ${guidance.kind}">${guidance.text}</div>`;
             if (results.loadSensor?.kind === 'estimatedCurrent') {
-                html += `<div class="message info" style="margin-top: 10px;">Direct SVI3 core current was not present in this log, so load filtering used a calculated current estimate from SVI3 core power divided by VDD voltage. This is fine for selecting heavy-load rows.</div>`;
+                html += `<div class="message info" style="margin-top: 10px;">Direct SVI3 TFN VDDCR_VDD rail current was absent, so filtering used core-rail power divided by rail voltage. This coarse proxy selects load rows only; it is not per-core current or voltage.</div>`;
             } else if (results.loadSensor?.kind === 'tdc') {
                 html += `<div class="message warn" style="margin-top: 10px;">Load filtering used CPU TDC because direct CPU core current was not present. Treat row filtering as a fallback estimate.</div>`;
             }
@@ -2477,12 +2556,13 @@
             }
             html += '<div class="metrics" style="margin-top: 16px;">';
             html += metricHTML('Filtered rows', `${results.validRows}`, `${rowLabel} / ${validPercent}% of log`, rowStatus);
-            html += metricHTML('VID std dev', results.stdDev.toFixed(3), 'mV overall spread', spreadStatus);
-            html += metricHTML('Max high VID delta', results.maxDelta.toFixed(3), `target < ${results.mvStep} mV`, maxDeltaStatus);
-            html += metricHTML('Correlation', results.correlation.toFixed(3), 'target >= 0.950', correlationStatus);
+            html += metricHTML('VID RMS spread', results.stdDev.toFixed(3), 'mV; context only', spreadStatus);
+            html += metricHTML('Max high VID residual', results.maxDelta.toFixed(3), `trial threshold < ${results.mvStep} mV`, maxDeltaStatus);
+            html += metricHTML('VID co-movement', results.correlation.toFixed(3), `${formatCorrelationContext(results.correlation)}; context only`);
             html += metricHTML('Clock stretch', formatClockStretchMetric(results.clockStretch), 'worst p95 reported/effective gap', clockStretchStatus);
             html += metricHTML('Limit headroom', formatLimitHeadroomMetric(results.limitHeadroom), formatLimitHeadroomDetail(results.limitHeadroom), limitHeadroomStatus);
             html += metricHTML('Load filter', formatLoadSensorMetric(results.loadSensor), formatLoadThresholdMetric(results.loadThreshold));
+            html += metricHTML('SVI3 VDD rail', formatRailVoltageMetric(results.railContext), formatRailVoltageDetail(results.railContext));
             html += metricHTML('Scope', scopeLabel, groupCount > 1 ? 'per-CCD baseline' : 'single baseline');
             html += '</div>';
 
@@ -2494,7 +2574,7 @@
                 const coreIdx = getCoreIndexFromVidColumn(col);
                 if (coreIdx !== null) {
                     const group = getCoreGroupLabel(results.groups, coreIdx);
-                    const delta = (mean - results.referenceMeans[coreIdx]) * 1000;
+                    const delta = (mean - results.referenceBaselines[coreIdx]) * 1000;
                     const deltaClass = delta >= 0 ? 'positive' : 'negative';
                     html += `<tr><td>Core ${coreIdx}</td><td>${group}</td><td>${mean.toFixed(6)} V</td><td class="${deltaClass}">${delta >= 0 ? '+' : ''}${delta.toFixed(3)} mV</td></tr>`;
                 }
@@ -2502,9 +2582,12 @@
             html += '</tbody></table></div>';
 
             html += '<div class="result-card">';
-            html += '<div class="card-head"><h3>Recommended offsets</h3><div class="button-row"><button type="button" class="ghost-btn" onclick="useRecommendationsAsCurrent()">Use</button><button type="button" class="ghost-btn" onclick="copyRecommendations()">Copy</button></div></div>';
-            if (sortedRecs.length === 0) {
-                html += '<p style="padding: 14px; margin: 0; color: var(--muted);">No recommendations available.</p>';
+            const trialCardTitle = results.recommendationGate?.actionable ? 'Experimental trial offsets' : 'No trial generated';
+            html += `<div class="card-head"><h3>${trialCardTitle}</h3>${results.recommendationGate?.actionable ? '<div class="button-row"><button type="button" class="ghost-btn" onclick="useRecommendationsAsCurrent()">Use</button><button type="button" class="ghost-btn" onclick="copyRecommendations()">Copy</button></div>' : ''}</div>`;
+            if (!results.recommendationGate?.actionable) {
+                html += '<p style="padding: 14px; margin: 0; color: var(--muted);">Current offsets remain unchanged; no trial list was produced from this log.</p>';
+            } else if (sortedRecs.length === 0) {
+                html += '<p style="padding: 14px; margin: 0; color: var(--muted);">No trial offsets available.</p>';
             } else {
                 html += '<div class="recommendation-list">';
                 sortedRecs.forEach(([core, offset]) => {
@@ -2552,7 +2635,7 @@
                 .filter(([, item]) => item.status === 'suspect')
                 .map(([core]) => `Core ${core}`)
                 .join(', ');
-            return `Possible clock stretching on ${suspectCores}. Treat VID recommendations from this log cautiously; reduce negative CO on suspect cores or verify with another workload before chasing VID balance.`;
+            return `Possible clock stretching on ${suspectCores}. Trial changes are suppressed; reduce negative CO manually on suspect cores or verify with another workload.`;
         }
 
         function getLimitHeadroomStatus(limitHeadroom) {
@@ -2582,7 +2665,7 @@
 
         function buildLimitHeadroomMessage(limitHeadroom) {
             const detail = formatLimitHeadroomDetail(limitHeadroom);
-            return `Experimental limit readout: ${limitHeadroom.primary.label} is the active limiter across the log (${detail}). For reliability, validate with a longer warm run before raising limits.`;
+            return `Limit context: ${limitHeadroom.primary.label} was the dominant limiter in this log (${detail}).`;
         }
 
         function mergeLimitScopeRanges(limitHeadroom) {
@@ -2615,10 +2698,20 @@
             return 'OK';
         }
 
+        function formatRailVoltageMetric(railContext) {
+            if (!railContext?.available) return 'n/a';
+            return `${railContext.meanVoltage.toFixed(4)} V`;
+        }
+
+        function formatRailVoltageDetail(railContext) {
+            if (!railContext?.available) return 'no SVI3 VDDCR_VDD voltage column';
+            return `${railContext.p10Voltage.toFixed(3)}-${railContext.p90Voltage.toFixed(3)} V at ${formatAmps(railContext.p10Current)}-${formatAmps(railContext.p90Current)}; shared rail, not an LLC measurement`;
+        }
+
         function formatLoadSensorMetric(loadSensor) {
             if (!loadSensor) return 'n/a';
-            if (loadSensor.kind === 'current') return 'Current';
-            if (loadSensor.kind === 'estimatedCurrent') return 'Est. current';
+            if (loadSensor.kind === 'current') return 'SVI3 rail current';
+            if (loadSensor.kind === 'estimatedCurrent') return 'SVI3 P/V proxy';
             if (loadSensor.kind === 'tdc') return 'CPU TDC';
             return 'Fallback';
         }
@@ -2658,16 +2751,16 @@
         }
 
         function getFilteredRowLabel(validRows) {
-            if (validRows >= 100) return 'high confidence';
-            if (validRows >= 30) return 'usable';
-            if (validRows >= 10) return 'low confidence';
-            return 'too few rows';
+            if (validRows >= 100) return '100+ telemetry rows';
+            if (validRows >= 30) return '30-99 telemetry rows';
+            if (validRows >= 10) return '10-29 telemetry rows';
+            return 'fewer than 10 telemetry rows';
         }
 
-        function getCorrelationStatus(correlation) {
-            if (correlation >= 0.95) return 'good';
-            if (correlation >= 0.9) return 'warn';
-            return 'bad';
+        function formatCorrelationContext(correlation) {
+            if (correlation >= 0.95) return 'high shared movement';
+            if (correlation >= 0.9) return 'moderate shared movement';
+            return 'low shared movement';
         }
 
         function getLargestRecommendationChange(recommendations, currentOffsets) {
@@ -2679,75 +2772,33 @@
             return changes.length > 0 ? Math.max(...changes) : 0;
         }
 
-        function buildGuidance(results, maxDeltaStatus, correlationStatus, rowStatus) {
+        function buildGuidance(results, maxDeltaStatus, rowStatus) {
             const largestChange = getLargestRecommendationChange(results.recommendations, results.currentOffsets);
 
-            if (rowStatus === 'bad') {
+            if (!results.recommendationGate?.actionable) {
                 return {
-                    kind: 'error',
-                    text: 'Too few filtered rows. Collect a longer or heavier log before trusting recommendations.'
-                };
-            }
-
-            if (rowStatus === 'warn' && largestChange <= 1) {
-                return {
-                    kind: 'success',
-                    text: 'Filtered row count is low and recommendations are only one-step changes. Collect another log or ignore tiny adjustments.'
-                };
-            }
-
-            if (correlationStatus === 'good' && maxDeltaStatus === 'good') {
-                if (largestChange <= 1) {
-                    return {
-                        kind: 'success',
-                        text: 'Looks converged: VID correlation is strong and the largest high-VID core delta is below one CO step. Start stability testing. Only keep tuning if the same core keeps asking for the same direction across fresh logs.'
-                    };
-                }
-
-                return {
-                    kind: 'success',
-                    text: 'VID quality looks good. The per-core pattern is probably dialed in; preserve it and move all cores together for stability-limit testing.'
-                };
-            }
-
-            if (correlationStatus === 'good' && maxDeltaStatus !== 'good') {
-                return {
-                    kind: 'success',
-                    text: 'Correlation is good, but the largest high-VID core delta is still above one CO step. One more harmonization pass may help before lockstep stability testing.'
-                };
-            }
-
-            if (correlationStatus === 'warn') {
-                if (maxDeltaStatus === 'good') {
-                    return {
-                        kind: 'success',
-                        text: 'The largest high-VID core delta is already below one CO step. Correlation is only moderate, so treat remaining small changes as noise and move toward stability testing.'
-                    };
-                }
-
-                return {
-                    kind: 'success',
-                    text: 'The largest high-VID core delta is still above target and correlation is usable. Consider one conservative harmonization pass, then verify with a fresh log.'
+                    kind: rowStatus === 'bad' ? 'error' : 'warn',
+                    text: `No trial changes are actionable from this log. ${results.recommendationGate?.reason || 'Collect a cleaner matched-load log.'}`
                 };
             }
 
             if (maxDeltaStatus === 'good') {
                 return {
                     kind: 'success',
-                    text: 'The largest high-VID core delta is already below one CO step. Correlation is low, so do not chase remaining changes; move toward stability testing.'
+                    text: 'No high-side VID residual exceeds the configured step estimate in this log. This is not a stability result; validate with varied workloads.'
                 };
             }
 
-            if (maxDeltaStatus === 'warn') {
+            if (largestChange === 0) {
                 return {
-                    kind: 'success',
-                    text: 'The largest high-VID core delta is close but correlation is low. Ignore one-step changes; either verify with a fresh log or move to stability testing.'
+                    kind: 'warn',
+                    text: 'A high-side VID residual remains, but no bounded trial movement is available. Do not infer stability or efficiency from VID alone.'
                 };
             }
 
             return {
                 kind: 'success',
-                text: 'The largest high-VID core delta is still high, so another conservative harmonization pass can still help. Verify with a fresh log afterward.'
+                text: 'Recommendations use complete configured mV steps above each CCD baseline.'
             };
         }
 
