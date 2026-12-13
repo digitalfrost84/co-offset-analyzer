@@ -1,12 +1,35 @@
+<div align="center">
+
+<img src="favicon.svg" alt="Ryzen CO Offset Analyzer" width="76" height="76">
+
 # Ryzen CO Offset Analyzer
 
-A single-file browser tool for producing per-core AMD Ryzen Curve Optimizer recommendations from HWiNFO64 CSV logs.
+**Single-file browser tool for producing per-core AMD Ryzen Curve Optimizer recommendations from HWiNFO64 CSV logs.**
 
-The analyzer runs entirely in your browser. CSV data is processed locally and is not uploaded anywhere.
+[![Live Web App](https://img.shields.io/badge/Live%20Web%20App-GitHub%20Pages-111111?logo=githubpages&logoColor=white)](https://digitalfrost84.github.io/co-offset-analyzer/)
+[![Offline](https://img.shields.io/badge/Runtime-100%25%20Local%20%2F%20Zero%20Build-2ea44f)](#quick-start)
+[![Input](https://img.shields.io/badge/Input-HWiNFO64%20CSV-ED1C24?logo=amd&logoColor=white)](#hwinfo64-logging-tips)
+[![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0-blue)](LICENSE)
+
+[Preview](#preview) · [Features](#features) · [Quick Start](#quick-start) · [Iteration Guide](#beginner-iteration-guide) · [Logging Tips](#hwinfo64-logging-tips) · [Safety](#safety-notes) · [License](#license)
+
+*Runs entirely in your browser — CSV data is processed locally and never uploaded anywhere.*
+
+</div>
+
+---
+
+## Preview
+
+<p align="center">
+  <img src="docs/screenshots/analyzer-preview.png" alt="Ryzen CO Offset Analyzer showing per-core VID residuals, field spread, and telemetry summary" width="820">
+</p>
 
 `index.html` is the current interface. The historical V1 interface is kept as [`index-v1.html`](https://raw.githubusercontent.com/digitalfrost84/co-offset-analyzer/main/index-v1.html) with the engine as it was in July 2026; `index.html` has since gained the time-aware convergence analysis. To use the analyzer locally, download `index.html`, `v2.css` and the `fonts/` folder together; the fonts (Inter and Recursive, SIL Open Font License) are self-hosted so nothing is fetched from the network.
 
 The harmonizer targets the relative per-core VID requests observed during the same loaded samples. It predicts how each legal whole-step CO move changes the residual field, then selects the fewest core changes that can bring each CPU/CCD group inside the configured mV-per-step target. A small hysteresis margin prevents dots sitting only just beyond a guide from starting another correction pass.
+
+---
 
 ## Features
 
